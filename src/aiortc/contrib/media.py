@@ -659,6 +659,15 @@ class RelayStreamTrack(MediaStreamTrack):
             self._relay._stop(self)
             self._relay = None
             self._source = None
+            # The relay no longer feeds this proxy, so wake a pending recv().
+            self._put(None)
+
+    def _put(self, frame: Union[Frame, Packet, None]) -> None:
+        if self._buffered:
+            self._queue.put_nowait(frame)
+        else:
+            self._frame = frame
+            self._new_frame_event.set()
 
 
 class MediaRelay:
@@ -722,11 +731,7 @@ class MediaRelay:
             except MediaStreamError:
                 frame = None
             for proxy in self.__proxies[track]:
-                if proxy._buffered:
-                    proxy._queue.put_nowait(frame)
-                else:
-                    proxy._frame = frame
-                    proxy._new_frame_event.set()
+                proxy._put(frame)
             if frame is None:
                 break
 

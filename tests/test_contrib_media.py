@@ -242,6 +242,26 @@ class MediaBlackholeTest(TestCase):
         await recorder.stop()
 
 
+class IdleAudioTrack(MediaStreamTrack):
+    """
+    A source that produces no frame until it is stopped.
+    """
+
+    kind = "audio"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._stopped = asyncio.Event()
+
+    async def recv(self) -> av.AudioFrame:
+        await self._stopped.wait()
+        raise MediaStreamError
+
+    def stop(self) -> None:
+        super().stop()
+        self._stopped.set()
+
+
 class MediaRelayTest(MediaTestCase):
     async def recv(
         self, proxy1: MediaStreamTrack, proxy2: MediaStreamTrack
@@ -328,6 +348,27 @@ class MediaRelayTest(MediaTestCase):
 
         # stop source track
         source.stop()
+
+    async def check_stop_consumer_wakes_pending_recv(self, buffered: bool) -> None:
+        source = IdleAudioTrack()
+        relay = MediaRelay()
+        proxy = relay.subscribe(source, buffered=buffered)
+        pending = asyncio.ensure_future(proxy.recv())
+        await asyncio.sleep(0.1)
+
+        proxy.stop()
+        with self.assertRaises(MediaStreamError):
+            await asyncio.wait_for(pending, 1)
+
+        source.stop()
+
+    @asynctest
+    async def test_stop_consumer_wakes_pending_recv(self) -> None:
+        await self.check_stop_consumer_wakes_pending_recv(buffered=True)
+
+    @asynctest
+    async def test_stop_consumer_wakes_pending_recv_unbuffered(self) -> None:
+        await self.check_stop_consumer_wakes_pending_recv(buffered=False)
 
     @asynctest
     async def test_audio_stop_source(self) -> None:
