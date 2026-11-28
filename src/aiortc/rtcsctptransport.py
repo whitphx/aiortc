@@ -1359,7 +1359,8 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         ):
             schunk = self._sent_queue.popleft()
             done += 1
-            if not schunk._acked:
+            # Abandoned chunks do not advance cwnd (RFC 3758 section 3.5 A2).
+            if not (schunk._acked or schunk._abandoned):
                 done_bytes += schunk._book_size
             self._flight_size_decrease(schunk)
 
@@ -1386,7 +1387,10 @@ class RTCSctpTransport(AsyncIOEventEmitter):
                     break
                 if schunk.tsn in seen:
                     if not schunk._acked:
-                        done_bytes += schunk._book_size
+                        # Abandoned chunks do not advance cwnd, but still show
+                        # which chunks are missing (RFC 3758 section 3.5 A2).
+                        if not schunk._abandoned:
+                            done_bytes += schunk._book_size
                         schunk._acked = True
                         highest_newly_acked = schunk.tsn
                     self._flight_size_decrease(schunk)
@@ -1395,7 +1399,9 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             for schunk in self._sent_queue:
                 if uint32_gt(schunk.tsn, highest_newly_acked):
                     break
-                if schunk.tsn not in seen:
+                # An abandoned chunk counts as acknowledged, so it cannot be
+                # lost (RFC 3758 section 3.5 A2).
+                if schunk.tsn not in seen and not schunk._abandoned:
                     schunk._misses += 1
                     if schunk._misses == 3:
                         schunk._misses = 0

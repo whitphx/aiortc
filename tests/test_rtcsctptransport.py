@@ -2652,6 +2652,38 @@ class RTCSctpTransportTest(TestCase):
             )
 
     @asynctest
+    async def test_receive_sack_abandoned_acked_cumulatively(self) -> None:
+        async with client_standalone() as client:
+            client._advanced_peer_ack_tsn = 0
+            client._cwnd = 4 * USERDATA_MAX_LENGTH
+            client._last_sacked_tsn = 0
+            client._local_tsn = 1
+            client._send_chunk = noop_send_chunk  # type: ignore
+
+            # Send a reliable chunk, a chunk which is never retransmitted, then 2
+            # reliable chunks.
+            await client._send(123, 456, b"A" * USERDATA_MAX_LENGTH)
+            await client._send(123, 456, b"B" * USERDATA_MAX_LENGTH, max_retransmits=0)
+            await client._send(123, 456, b"C" * USERDATA_MAX_LENGTH * 2)
+            self.assertEqual(outstanding_tsns(client), [1, 2, 3, 4])
+
+            # TSN 2 is abandoned behind TSN 1, and the other chunks fill cwnd
+            # in congestion avoidance.
+            self.assertEqual(client._maybe_abandon(client._sent_queue[1]), True)
+            client._cwnd = 3 * USERDATA_MAX_LENGTH
+            client._ssthresh = USERDATA_MAX_LENGTH
+            self.assertEqual(client._flight_size, client._cwnd)
+
+            # All chunks are acknowledged, and only those which were not
+            # abandoned count towards cwnd growth.
+            sack = SackChunk()
+            sack.cumulative_tsn = 4
+            await client._receive_chunk(sack)
+            self.assertEqual(outstanding_tsns(client), [])
+            self.assertEqual(client._cwnd, 4 * USERDATA_MAX_LENGTH)
+            self.assertEqual(client._partial_bytes_acked, 0)
+
+    @asynctest
     async def test_receive_sack_abandoned_fragments_flight_size(self) -> None:
         async with client_standalone() as client:
             client._cwnd = 8 * USERDATA_MAX_LENGTH
@@ -2679,6 +2711,98 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(outstanding_tsns(client), [])
             self.assertEqual(queued_tsns(client), [])
             self.assertEqual(client._flight_size, 0)
+
+    @asynctest
+    async def test_receive_sack_abandoned_gap_acked(self) -> None:
+        async with client_standalone() as client:
+            client._advanced_peer_ack_tsn = 0
+            client._cwnd = 5 * USERDATA_MAX_LENGTH
+            client._last_sacked_tsn = 0
+            client._local_tsn = 1
+            client._send_chunk = noop_send_chunk  # type: ignore
+
+            # Send 2 reliable chunks, a chunk which is never retransmitted, then
+            # 2 reliable chunks.
+            await client._send(123, 456, b"A" * USERDATA_MAX_LENGTH * 2)
+            await client._send(123, 456, b"B" * USERDATA_MAX_LENGTH, max_retransmits=0)
+            await client._send(123, 456, b"C" * USERDATA_MAX_LENGTH * 2)
+            self.assertEqual(outstanding_tsns(client), [1, 2, 3, 4, 5])
+
+            # TSN 3 is abandoned, and the other chunks fill cwnd in congestion
+            # avoidance.
+            self.assertEqual(client._maybe_abandon(client._sent_queue[2]), True)
+            client._cwnd = 4 * USERDATA_MAX_LENGTH
+            client._ssthresh = USERDATA_MAX_LENGTH
+            self.assertEqual(client._flight_size, client._cwnd)
+
+            # TSN 1 is acknowledged and TSN 3 to 5 are gap-acknowledged, and
+            # only those which were not abandoned count towards cwnd growth.
+            sack = SackChunk()
+            sack.cumulative_tsn = 1
+            sack.gaps = [(2, 4)]
+            await client._receive_chunk(sack)
+            self.assertEqual(client._cwnd, 4 * USERDATA_MAX_LENGTH)
+            self.assertEqual(client._partial_bytes_acked, 3 * USERDATA_MAX_LENGTH)
+
+    @asynctest
+    async def test_receive_sack_abandoned_gap_acked_strikes_missing(self) -> None:
+        async with client_standalone() as client:
+            client._advanced_peer_ack_tsn = 0
+            client._last_sacked_tsn = 0
+            client._local_tsn = 1
+            client._send_chunk = noop_send_chunk  # type: ignore
+
+            # Send a reliable chunk, then a chunk which is never retransmitted.
+            await client._send(123, 456, b"A" * USERDATA_MAX_LENGTH)
+            await client._send(123, 456, b"B" * USERDATA_MAX_LENGTH, max_retransmits=0)
+            self.assertEqual(outstanding_tsns(client), [1, 2])
+            self.assertEqual(client._maybe_abandon(client._sent_queue[1]), True)
+
+            # The abandoned TSN 2 is gap-acknowledged, which reports TSN 1 missing.
+            sack = SackChunk()
+            sack.cumulative_tsn = 0
+            sack.gaps = [(2, 2)]
+            await client._receive_chunk(sack)
+            self.assertEqual(client._sent_queue[0]._misses, 1)
+
+    @asynctest
+    async def test_receive_sack_abandoned_not_struck(self) -> None:
+        async with client_standalone() as client:
+            client._advanced_peer_ack_tsn = 0
+            client._cwnd = 8 * USERDATA_MAX_LENGTH
+            client._last_sacked_tsn = 0
+            client._local_tsn = 1
+            client._send_chunk = noop_send_chunk  # type: ignore
+
+            # Send a reliable chunk, a chunk which is never retransmitted, then 4
+            # reliable chunks.
+            await client._send(123, 456, b"A" * USERDATA_MAX_LENGTH)
+            await client._send(123, 456, b"B" * USERDATA_MAX_LENGTH, max_retransmits=0)
+            await client._send(123, 456, b"C" * USERDATA_MAX_LENGTH * 4)
+            self.assertEqual(outstanding_tsns(client), [1, 2, 3, 4, 5, 6])
+
+            # TSN 1 and 2 are reported missing twice.
+            for last_acked in (3, 4):
+                sack = SackChunk()
+                sack.cumulative_tsn = 0
+                sack.gaps = [(3, last_acked)]
+                await client._receive_chunk(sack)
+
+            # T3 expires, so TSN 1 is retransmitted and TSN 2 is abandoned
+            # behind it.
+            client._t3_expired()
+            await asyncio.sleep(0)
+            self.assertEqual(outstanding_tsns(client), [1, 2, 3, 4, 5, 6])
+            self.assertEqual(client._cwnd, USERDATA_MAX_LENGTH)
+
+            # TSN 1 and 2 are reported missing again, which is no loss for the
+            # abandoned TSN 2.
+            sack = SackChunk()
+            sack.cumulative_tsn = 0
+            sack.gaps = [(3, 5)]
+            await client._receive_chunk(sack)
+            self.assertIsNone(client._fast_recovery_exit)
+            self.assertEqual(client._cwnd, USERDATA_MAX_LENGTH)
 
     @asynctest
     async def test_receive_sack_abandoned_queued_fragments(self) -> None:
