@@ -60,17 +60,20 @@ def can_start_dtls(dtlsTransport: RTCDtlsTransport) -> bool:
     return dtlsTransport.state == "new" and dtlsTransport.transport.state == "completed"
 
 
-def can_start_ice(iceTransport: RTCIceTransport) -> bool:
+def can_start_ice(iceTransport: RTCIceTransport, trickle: bool) -> bool:
     """
     Return whether ICE can start.
 
-    The checks use the gathered candidates, so gathering must have completed, and
-    a closed transport cannot be started. If no candidates were gathered, ICE
-    goes on to fail once the remote candidates end (W3C WebRTC section 5.6.4).
+    The checks use the gathered candidates, so gathering must have completed, or
+    only started when trickling, and a closed transport cannot be started. If no
+    candidates were gathered, ICE goes on to fail once the remote candidates end
+    (W3C WebRTC section 5.6.4).
     """
-    return (
-        iceTransport.iceGatherer.state == "completed" and iceTransport.state != "closed"
-    )
+    if trickle:
+        gathered = iceTransport.iceGatherer.state != "new"
+    else:
+        gathered = iceTransport.iceGatherer.state == "completed"
+    return gathered and iceTransport.state != "closed"
 
 
 def filter_preferred_codecs(
@@ -429,9 +432,11 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         self.__sctpRemoteCaps: Optional[RTCSctpCapabilities] = None
         self.__stream_id = str(uuid.uuid4())
         self.__transceivers: list[RTCRtpTransceiver] = []
+        self.__trickling = False
 
         self.__closeTask: Optional[asyncio.Task] = None
         self.__connectionState = "new"
+        self.__gatherTasks: set[asyncio.Future[None]] = set()
         self.__iceConnectionState = "new"
         self.__iceGatheringState = "new"
         self.__isClosed: Optional[asyncio.Future[bool]] = None
@@ -641,6 +646,11 @@ class RTCPeerConnection(AsyncIOEventEmitter):
             return
         self.__isClosed = asyncio.Future()
         self.__setSignalingState("closed")
+
+        # Stop gathering candidates.
+        for task in self.__gatherTasks:
+            task.cancel()
+        await asyncio.gather(*self.__gatherTasks, return_exceptions=True)
 
         # stop senders / receivers
         for transceiver in self.__transceivers:
@@ -997,7 +1007,22 @@ class RTCPeerConnection(AsyncIOEventEmitter):
 
         # Gather candidates and add them to the stored description. A pending
         # __connect() task may run meanwhile, as the description is applied.
-        await self.__gather()
+        # An answer only trickles if the offer supports it (RFC 9429 section 5.3.1).
+        self.__trickling = self.__configuration.trickleIce and (
+            description.type == "offer"
+            or any(
+                "trickle" in (media.ice_options or "").split()
+                for media in self.__remoteDescription().media
+            )
+        )
+        if self.__trickling:
+            # The gathering tasks must start before the __connect() task below.
+            for iceTransport in self.__iceTransports:
+                self.__gatherTasks.add(
+                    asyncio.ensure_future(iceTransport.iceGatherer.gather())
+                )
+        else:
+            await self.__gather()
         for i, media in enumerate(description.media):
             if is_rejected(media):
                 continue
@@ -1006,6 +1031,8 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                 add_transport_description(media, transceiver.receiver.transport)
             elif media.kind == "application":
                 add_transport_description(media, self.__sctp.transport)
+            if self.__trickling:
+                media.ice_options = "trickle"
 
         # Start the transports and transceivers in the background.
         asyncio.ensure_future(self.__connect())
@@ -1238,7 +1265,10 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         for transceiver in self.__transceivers:
             dtlsTransport = transceiver.receiver.transport
             iceTransport = dtlsTransport.transport
-            if can_start_ice(iceTransport) and transceiver in self.__remoteIce:
+            if (
+                can_start_ice(iceTransport, self.__trickling)
+                and transceiver in self.__remoteIce
+            ):
                 await iceTransport.start(self.__remoteIce[transceiver])
                 if can_start_dtls(dtlsTransport):
                     await dtlsTransport.start(self.__remoteDtls[transceiver])
@@ -1257,7 +1287,10 @@ class RTCPeerConnection(AsyncIOEventEmitter):
         if self.__sctp:
             dtlsTransport = self.__sctp.transport
             iceTransport = dtlsTransport.transport
-            if can_start_ice(iceTransport) and self.__sctp in self.__remoteIce:
+            if (
+                can_start_ice(iceTransport, self.__trickling)
+                and self.__sctp in self.__remoteIce
+            ):
                 await iceTransport.start(self.__remoteIce[self.__sctp])
                 if can_start_dtls(dtlsTransport):
                     await dtlsTransport.start(self.__remoteDtls[self.__sctp])
@@ -1302,6 +1335,10 @@ class RTCPeerConnection(AsyncIOEventEmitter):
                 iceTransportPolicy=self.__configuration.iceTransportPolicy,
             )
 
+        iceGatherer.on(
+            "icecandidate",
+            lambda candidate: self.__onIceCandidate(iceGatherer, candidate),
+        )
         iceGatherer.on("statechange", self.__updateIceGatheringState)
         iceTransport = RTCIceTransport(iceGatherer)
         iceTransport.on("statechange", self.__updateIceConnectionState)
@@ -1427,6 +1464,33 @@ class RTCPeerConnection(AsyncIOEventEmitter):
     def __log_debug(self, msg: str, *args: object) -> None:
         logger.debug(f"RTCPeerConnection() {msg}", *args)
 
+    def __onIceCandidate(
+        self, iceGatherer: RTCIceGatherer, candidate: RTCIceCandidate
+    ) -> None:
+        # Without trickling, the description gets every candidate once gathered.
+        if not self.__trickling:
+            return
+
+        # Add the candidate to the description, and signal it once for the media
+        # sections bundled on its transport, with the BUNDLE-tagged one if it is
+        # among them (RFC 9429 section 3.5.1).
+        description = self.__localDescription()
+        assert description is not None
+        bundleTag = get_bundle_tag(description)
+        for i, media in enumerate(description.media):
+            if is_rejected(media):
+                continue
+            elif media.kind in ["audio", "video"]:
+                dtlsTransport = self.__getTransceiverByMLineIndex(i).receiver.transport
+            else:
+                dtlsTransport = self.__sctp.transport
+            if dtlsTransport.transport.iceGatherer is iceGatherer:
+                media.ice_candidates.append(candidate)
+                if candidate.sdpMid is None or media.rtp.muxId == bundleTag:
+                    candidate.sdpMid = media.rtp.muxId
+                    candidate.sdpMLineIndex = i
+        self.emit("icecandidate", candidate)
+
     def __remoteDescription(self) -> Optional[sdp.SessionDescription]:
         return self.__pendingRemoteDescription or self.__currentRemoteDescription
 
@@ -1545,6 +1609,15 @@ class RTCPeerConnection(AsyncIOEventEmitter):
             )
             self.__iceGatheringState = state
             self.emit("icegatheringstatechange")
+
+            # Signal that gathering is complete (RFC 9429 section 3.5.1).
+            if state == "complete" and self.__trickling and not self.__isClosed:
+                description = self.__localDescription()
+                assert description is not None
+                for media in description.media:
+                    if not is_rejected(media):
+                        media.ice_candidates_complete = True
+                self.emit("icecandidate", None)
 
     def __validate_description(
         self, description: sdp.SessionDescription, is_local: bool

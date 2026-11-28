@@ -90,3 +90,12 @@ class RTCConfiguration:
 
     alwaysNegotiateDataChannels: bool = False
     "Whether to always negotiate data channels in the SDP."
+
+    trickleIce: bool = False
+    """
+    Whether :meth:`RTCPeerConnection.setLocalDescription` returns without
+    waiting for ICE gathering to complete.
+
+    The candidates are then signalled with the `"icecandidate"` event as they
+    are gathered, and need to be sent to the remote peer.
+    """

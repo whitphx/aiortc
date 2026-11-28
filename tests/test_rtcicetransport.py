@@ -253,6 +253,34 @@ class RTCIceGathererTest(TestCase):
         await gatherer._connection.close()
 
     @asynctest
+    async def test_gather_emits_candidates(self) -> None:
+        gatherer = RTCIceGatherer(iceServers=[])
+        candidates: list[RTCIceCandidate] = []
+        gatherer.on("icecandidate", candidates.append)
+        await gatherer.gather()
+        self.assertTrue(len(candidates) > 0)
+        self.assertEqual(candidates, gatherer.getLocalCandidates())
+
+        # close
+        await gatherer._connection.close()
+
+    @asynctest
+    async def test_gather_emits_candidates_error(self) -> None:
+        gatherer = RTCIceGatherer(iceServers=[])
+
+        @gatherer.on("icecandidate")
+        def on_icecandidate(candidate: RTCIceCandidate) -> None:
+            raise ValueError("listener failed")
+
+        # Gathering stops and completes.
+        with self.assertRaises(ValueError):
+            await gatherer.gather()
+        self.assertEqual(gatherer.state, "completed")
+
+        # close
+        await gatherer._connection.close()
+
+    @asynctest
     async def test_gather_relay(self) -> None:
         # The default STUN server must not yield server-reflexive candidates, and
         # without a TURN server nothing is left (RFC 9429 section 3.5.3).

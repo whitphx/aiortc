@@ -6,12 +6,14 @@ from typing import Any, Optional, Union
 from unittest import TestCase
 from unittest.mock import patch
 
+import aioice.ice
 import aioice.stun
 from aiortc import (
     RTCBundlePolicy,
     RTCConfiguration,
     RTCDataChannel,
     RTCIceCandidate,
+    RTCIceServer,
     RTCIceTransportPolicy,
     RTCPeerConnection,
     RTCSessionDescription,
@@ -5308,6 +5310,210 @@ a=rtpmap:8 PCMA/8000
     @asynctest
     async def test_connect_datachannel_trickle_with_mline_index(self) -> None:
         await self._test_connect_datachannel_trickle(with_mid=False)
+
+    @asynctest
+    async def test_connect_datachannel_trickle_ice(self) -> None:
+        pc1 = RTCPeerConnection(RTCConfiguration(iceServers=[], trickleIce=True))
+        pc1_candidates: list[Optional[RTCIceCandidate]] = []
+        pc2 = RTCPeerConnection(RTCConfiguration(iceServers=[], trickleIce=True))
+        pc2_candidates: list[Optional[RTCIceCandidate]] = []
+        pc1.on("icecandidate", pc1_candidates.append)
+        pc2.on("icecandidate", pc2_candidates.append)
+        dc = pc1.createDataChannel("chat")
+
+        # The descriptions are applied before any candidate is gathered.
+        await pc1.setLocalDescription(await pc1.createOffer())
+        self.assertFalse("a=candidate:" in pc1.localDescription.sdp)
+        self.assertFalse("a=end-of-candidates" in pc1.localDescription.sdp)
+        self.assertTrue("a=ice-options:trickle" in pc1.localDescription.sdp)
+        await pc2.setRemoteDescription(pc1.localDescription)
+        await pc2.setLocalDescription(await pc2.createAnswer())
+        self.assertFalse("a=candidate:" in pc2.localDescription.sdp)
+        self.assertTrue("a=ice-options:trickle" in pc2.localDescription.sdp)
+        await pc1.setRemoteDescription(pc2.localDescription)
+
+        # Candidates are signalled as they are gathered, then gathering ends.
+        await self.sleepWhile(
+            lambda: (
+                pc1.iceGatheringState != "complete"
+                or pc2.iceGatheringState != "complete"
+            )
+        )
+        for candidate in pc1_candidates:
+            await pc2.addIceCandidate(candidate)
+        for candidate in pc2_candidates:
+            await pc1.addIceCandidate(candidate)
+        for candidates in [pc1_candidates, pc2_candidates]:
+            self.assertIsNone(candidates[-1])
+            for candidate in candidates[:-1]:
+                assert candidate is not None
+                self.assertEqual(candidate.sdpMid, "0")
+                self.assertEqual(candidate.sdpMLineIndex, 0)
+
+        # The local descriptions now hold the candidates.
+        self.assertHasIceCandidates(pc1.localDescription)
+        self.assertHasIceCandidates(pc2.localDescription)
+
+        # Applying the answer starts the checks in a background task.
+        await self.sleepWhile(lambda: pc1.iceConnectionState == "new")
+        await self.assertIceCompleted(pc1, pc2)
+        await self.assertDataChannelOpen(dc)
+
+        await pc1.close()
+        await pc2.close()
+
+    @asynctest
+    async def test_connect_trickle_ice_bundle_tag_not_first(self) -> None:
+        pc1 = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        pc1.addTrack(AudioStreamTrack())
+        pc1.addTrack(VideoStreamTrack())
+        pc2 = RTCPeerConnection(RTCConfiguration(iceServers=[], trickleIce=True))
+        pc2_candidates: list[Optional[RTCIceCandidate]] = []
+        pc2.on("icecandidate", pc2_candidates.append)
+
+        # The BUNDLE-tagged "m=" section is the video one. The offerer does not
+        # trickle, so that its own view of the BUNDLE group does not matter.
+        await pc1.setLocalDescription(await pc1.createOffer())
+        offer = RTCSessionDescription(
+            sdp=pc1.localDescription.sdp.replace(
+                "a=group:BUNDLE 0 1", "a=group:BUNDLE 1 0"
+            ).replace("t=0 0\r\n", "t=0 0\r\na=ice-options:trickle\r\n"),
+            type="offer",
+        )
+        await pc2.setRemoteDescription(offer)
+        await pc2.setLocalDescription(await pc2.createAnswer())
+        self.assertEqual(bundle_groups(pc2.localDescription), [["1", "0"]])
+        await pc1.setRemoteDescription(pc2.localDescription)
+        await self.sleepWhile(lambda: pc2.iceGatheringState != "complete")
+
+        # Each candidate is signalled once, for the BUNDLE-tagged section.
+        self.assertIsNone(pc2_candidates[-1])
+        for candidate in pc2_candidates[:-1]:
+            assert candidate is not None
+            self.assertEqual(candidate.sdpMid, "1")
+            self.assertEqual(candidate.sdpMLineIndex, 1)
+            await pc1.addIceCandidate(candidate)
+        await pc1.addIceCandidate(None)
+
+        await self.assertIceCompleted(pc1, pc2)
+        await pc1.close()
+        await pc2.close()
+
+    @asynctest
+    async def test_connect_trickle_ice_with_rejected_media(self) -> None:
+        pc1 = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        pc1.addTrack(AudioStreamTrack())
+        pc1.addTrack(VideoStreamTrack())
+        dc = pc1.createDataChannel("chat")
+        pc2 = RTCPeerConnection(RTCConfiguration(iceServers=[], trickleIce=True))
+        pc2_candidates: list[Optional[RTCIceCandidate]] = []
+        pc2.on("icecandidate", pc2_candidates.append)
+
+        # The answer rejects audio and bundles data on the video transport. The
+        # offerer does not trickle, but the offer supports it.
+        await pc1.setLocalDescription(await pc1.createOffer())
+        mangled = RTCSessionDescription(
+            sdp=re.sub(
+                "^a=rtpmap:[0-9]+ (opus|G722|PCMU|PCMA)/.*\r\n",
+                "",
+                pc1.localDescription.sdp,
+                flags=re.M,
+            ).replace("t=0 0\r\n", "t=0 0\r\na=ice-options:trickle\r\n"),
+            type="offer",
+        )
+        await pc2.setRemoteDescription(mangled)
+        await pc2.setLocalDescription(await pc2.createAnswer())
+        await pc1.setRemoteDescription(pc2.localDescription)
+        await self.sleepWhile(lambda: pc2.iceGatheringState != "complete")
+        for candidate in pc2_candidates:
+            await pc1.addIceCandidate(candidate)
+
+        # Each candidate is signalled once, for the BUNDLE-tagged video.
+        parsed = SessionDescription.parse(pc2.localDescription.sdp)
+        self.assertIsNone(pc2_candidates[-1])
+        for candidate in pc2_candidates[:-1]:
+            assert candidate is not None
+            self.assertEqual(candidate.sdpMid, parsed.media[1].rtp.muxId)
+            self.assertEqual(candidate.sdpMLineIndex, 1)
+        self.assertEqual(
+            [len(media.ice_candidates) for media in parsed.media],
+            [0, len(pc2_candidates) - 1, len(pc2_candidates) - 1],
+        )
+        self.assertEqual(
+            [media.ice_candidates_complete for media in parsed.media],
+            [False, True, True],
+        )
+
+        # Applying the answer starts the checks in a background task.
+        await self.sleepWhile(lambda: pc1.iceConnectionState == "new")
+        await self.assertIceCompleted(pc1, pc2)
+        await self.assertDataChannelOpen(dc)
+
+        await pc1.close()
+        await pc2.close()
+
+    @asynctest
+    async def test_connect_trickle_ice_close_while_gathering(self) -> None:
+        allocating = asyncio.Event()
+        proceed = asyncio.Event()
+        allocated: list[aioice.ice.StunProtocol] = []
+
+        async def relayed_candidate(
+            *, component: int, protocol_factory: Callable[[], Any], **kwargs: Any
+        ) -> tuple[aioice.Candidate, aioice.ice.StunProtocol]:
+            allocating.set()
+            await proceed.wait()
+            loop = asyncio.get_running_loop()
+            _, protocol = await loop.create_datagram_endpoint(
+                protocol_factory, local_addr=("127.0.0.1", 0)
+            )
+            allocated.append(protocol)
+            raise AssertionError("allocation completed after close")
+
+        with patch("aioice.ice.relayed_candidate", relayed_candidate):
+            pc = RTCPeerConnection(
+                RTCConfiguration(
+                    iceServers=[
+                        RTCIceServer(
+                            "turn:192.0.2.1:3478", username="foo", credential="bar"
+                        )
+                    ],
+                    trickleIce=True,
+                )
+            )
+            pc.createDataChannel("chat")
+            await pc.setLocalDescription(await pc.createOffer())
+            await allocating.wait()
+
+            # Closing stops gathering, so no TURN allocation is left behind.
+            await pc.close()
+            proceed.set()
+            await asyncio.sleep(0.1)
+            self.assertEqual(allocated, [])
+            self.assertClosed(pc)
+
+    @asynctest
+    async def test_connect_trickle_ice_offer_without_trickle(self) -> None:
+        pc1 = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        pc2 = RTCPeerConnection(RTCConfiguration(iceServers=[], trickleIce=True))
+        pc2_candidates: list[Optional[RTCIceCandidate]] = []
+        pc2.on("icecandidate", pc2_candidates.append)
+        dc = pc1.createDataChannel("chat")
+
+        # The offer does not support trickle ICE, so the answer waits for
+        # gathering, holds every candidate and signals none.
+        await pc1.setLocalDescription(await pc1.createOffer())
+        await pc2.setRemoteDescription(pc1.localDescription)
+        await pc2.setLocalDescription(await pc2.createAnswer())
+        self.assertFalse("a=ice-options:trickle" in pc2.localDescription.sdp)
+        self.assertHasIceCandidates(pc2.localDescription)
+        self.assertEqual(pc2_candidates, [])
+        await pc1.setRemoteDescription(pc2.localDescription)
+
+        await self.assertIceCompleted(pc1, pc2)
+        await self.assertDataChannelOpen(dc)
+        await pc1.close()
+        await pc2.close()
 
     @asynctest
     async def test_connect_datachannel_max_packet_lifetime(self) -> None:

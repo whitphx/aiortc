@@ -215,6 +215,7 @@ class RTCIceGatherer(AsyncIOEventEmitter):
             ice_controlling=False,
             local_username=local_username,
             local_password=local_password,
+            on_local_candidate=self.__onLocalCandidate,
             transport_policy=ICE_TRANSPORT_POLICIES[iceTransportPolicy],
             **ice_kwargs,
         )
@@ -234,8 +235,10 @@ class RTCIceGatherer(AsyncIOEventEmitter):
         """
         if self.__state == "new":
             self.__setState("gathering")
-            await self._connection.gather_candidates()
-            self.__setState("completed")
+            try:
+                await self._connection.gather_candidates()
+            finally:
+                self.__setState("completed")
 
     @classmethod
     def getDefaultIceServers(cls) -> list[RTCIceServer]:
@@ -261,6 +264,9 @@ class RTCIceGatherer(AsyncIOEventEmitter):
             usernameFragment=self._connection.local_username,
             password=self._connection.local_password,
         )
+
+    def __onLocalCandidate(self, candidate: Candidate) -> None:
+        self.emit("icecandidate", candidate_from_aioice(candidate))
 
     def __setState(self, state: str) -> None:
         self.__state = state
