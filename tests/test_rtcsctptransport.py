@@ -3218,6 +3218,125 @@ class RTCSctpTransportTest(TestCase):
             self.assertEqual(queued_tsns(client), [])
 
     @asynctest
+    async def test_send_data_expired_before_retransmission(self) -> None:
+        sent: list[Chunk] = []
+
+        async def capture_send_chunk(chunk: Chunk) -> None:
+            sent.append(chunk)
+
+        async with client_standalone() as client:
+            client._advanced_peer_ack_tsn = 0
+            client._cwnd = 3 * USERDATA_MAX_LENGTH
+            client._last_sacked_tsn = 0
+            client._local_tsn = 1
+            client._send_chunk = capture_send_chunk  # type: ignore
+            client._ssthresh = 131072
+
+            with patch("aiortc.rtcsctptransport.time") as mock_time:
+                # Send a 3 fragment message which lives for 100 ms.
+                mock_time.monotonic.return_value = 1000.0
+                await client._send(
+                    123, 456, b"M" * USERDATA_MAX_LENGTH * 3, expiry=1000.1
+                )
+                self.assertEqual(outstanding_tsns(client), [1, 2, 3])
+
+                # T3 expires, and cwnd only allows retransmitting TSN 1.
+                client._t3_expired()
+                await asyncio.sleep(0)
+                sent.clear()
+
+                # TSN 1 is acknowledged once the lifetime is over, so the
+                # other fragments are abandoned instead of retransmitted.
+                mock_time.monotonic.return_value = 1000.2
+                sack = SackChunk()
+                sack.cumulative_tsn = 1
+                await client._receive_chunk(sack)
+
+            self.assertEqual([type(chunk) for chunk in sent], [ForwardTsnChunk])
+            self.assertEqual(cast(ForwardTsnChunk, sent[0]).cumulative_tsn, 3)
+            self.assertEqual(outstanding_tsns(client), [])
+            self.assertEqual(client._flight_size, 0)
+
+    @asynctest
+    async def test_send_data_expired_before_transmission(self) -> None:
+        sent: list[Chunk] = []
+
+        async def capture_send_chunk(chunk: Chunk) -> None:
+            sent.append(chunk)
+
+        async with client_standalone() as client:
+            client._advanced_peer_ack_tsn = 0
+            client._cwnd = 3 * USERDATA_MAX_LENGTH
+            client._last_sacked_tsn = 0
+            client._local_tsn = 1
+            client._send_chunk = capture_send_chunk  # type: ignore
+            client._ssthresh = 131072
+
+            with patch("aiortc.rtcsctptransport.time") as mock_time:
+                # Send a 6 fragment message which lives for 100 ms, of which
+                # only 3 fragments fit.
+                mock_time.monotonic.return_value = 1000.0
+                await client._send(
+                    123, 456, b"M" * USERDATA_MAX_LENGTH * 6, expiry=1000.1
+                )
+                self.assertEqual(outstanding_tsns(client), [1, 2, 3])
+                self.assertEqual(queued_tsns(client), [4, 5, 6])
+                sent.clear()
+
+                # TSN 1 is acknowledged once the lifetime is over, so the rest
+                # of the message is abandoned, sent or not.
+                mock_time.monotonic.return_value = 1000.2
+                sack = SackChunk()
+                sack.cumulative_tsn = 1
+                await client._receive_chunk(sack)
+                self.assertEqual([type(chunk) for chunk in sent], [ForwardTsnChunk])
+                self.assertEqual(cast(ForwardTsnChunk, sent[0]).cumulative_tsn, 6)
+                self.assertEqual(outstanding_tsns(client), [])
+                self.assertEqual(queued_tsns(client), [])
+                self.assertEqual(client._flight_size, 0)
+
+                # The next message is sent.
+                await client._send(123, 456, b"M" * USERDATA_MAX_LENGTH)
+                self.assertEqual(outstanding_tsns(client), [7])
+
+    @asynctest
+    async def test_send_data_expired_behind_reliable_message(self) -> None:
+        async with client_standalone() as client:
+            client._advanced_peer_ack_tsn = 0
+            client._cwnd = 3 * USERDATA_MAX_LENGTH
+            client._last_sacked_tsn = 0
+            client._local_tsn = 1
+            client._send_chunk = noop_send_chunk  # type: ignore
+            client._ssthresh = 131072
+
+            with patch("aiortc.rtcsctptransport.time") as mock_time:
+                # A reliable message fills cwnd, then a reliable message and a
+                # message which lives for 100 ms are queued.
+                mock_time.monotonic.return_value = 1000.0
+                await client._send(123, 456, b"A" * USERDATA_MAX_LENGTH * 3)
+                await client._send(123, 456, b"B" * USERDATA_MAX_LENGTH)
+                await client._send(
+                    124, 456, b"C" * USERDATA_MAX_LENGTH * 2, expiry=1000.1
+                )
+                self.assertEqual(outstanding_tsns(client), [1, 2, 3])
+                self.assertEqual(queued_tsns(client), [4, 5, 6])
+
+                # The first message is acknowledged once the lifetime is over,
+                # so the reliable message is sent and the other one abandoned.
+                mock_time.monotonic.return_value = 1000.2
+                sack = SackChunk()
+                sack.cumulative_tsn = 3
+                await client._receive_chunk(sack)
+
+            self.assertEqual(outstanding_tsns(client), [4, 5, 6])
+            self.assertEqual(
+                [chunk._abandoned for chunk in client._sent_queue],
+                [False, True, True],
+            )
+            self.assertEqual(queued_tsns(client), [])
+            self.assertEqual(client._flight_size, USERDATA_MAX_LENGTH)
+
+    @asynctest
     async def test_send_data_slow_start(self) -> None:
         sent_tsns = []
 

@@ -1829,14 +1829,16 @@ class RTCSctpTransport(AsyncIOEventEmitter):
         """
         Transmit outbound data.
         """
-        # send FORWARD TSN
-        if self._forward_tsn_chunk is not None:
-            await self._send_chunk(self._forward_tsn_chunk)
-            self._forward_tsn_chunk = None
+        # Expired messages are abandoned instead of retransmitted (RFC 3758
+        # section 4.1 TR4).
+        abandoned = False
+        for chunk in self._sent_queue:
+            if chunk._retransmit and self._maybe_abandon(chunk):
+                abandoned = True
+        if abandoned:
+            self._update_advanced_peer_ack_point()
 
-            # ensure T3 is running
-            if not self._t3_handle:
-                self._t3_start()
+        await self._transmit_forward_tsn()
 
         # limit burst size
         if self._fast_recovery_exit is not None:
@@ -1865,9 +1867,16 @@ class RTCSctpTransport(AsyncIOEventEmitter):
                     self._t3_restart()
             retransmit_earliest = False
 
+        abandoned = False
         while self._outbound_queue and self._flight_size < cwnd:
             chunk = self._outbound_queue.popleft()
             self._sent_queue.append(chunk)
+
+            # A queued chunk already has a TSN, so an expired one is skipped
+            # with a FORWARD TSN (RFC 3758 section 4.1 TR4).
+            if self._maybe_abandon(chunk):
+                abandoned = True
+                continue
             self._flight_size_increase(chunk)
 
             # update counters
@@ -1875,6 +1884,19 @@ class RTCSctpTransport(AsyncIOEventEmitter):
             chunk._sent_time = time.monotonic()
 
             await self._send_chunk(chunk)
+            if not self._t3_handle:
+                self._t3_start()
+
+        if abandoned:
+            self._update_advanced_peer_ack_point()
+            await self._transmit_forward_tsn()
+
+    async def _transmit_forward_tsn(self) -> None:
+        if self._forward_tsn_chunk is not None:
+            await self._send_chunk(self._forward_tsn_chunk)
+            self._forward_tsn_chunk = None
+
+            # ensure T3 is running
             if not self._t3_handle:
                 self._t3_start()
 
