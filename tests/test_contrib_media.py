@@ -1,10 +1,12 @@
 import asyncio
 import errno
 import fractions
+import gc
 import os
 import tempfile
 import time
 import wave
+import weakref
 from collections.abc import Iterator, Sequence
 from typing import Any, Optional, cast
 from unittest import TestCase
@@ -328,6 +330,34 @@ class MediaRelayTest(MediaTestCase):
 
         # stop source track
         source.stop()
+
+    @asynctest
+    async def test_first_read_after_source_ended(self) -> None:
+        source = AudioStreamTrack()
+        relay = MediaRelay()
+        proxy1 = relay.subscribe(source)
+        proxy2 = relay.subscribe(source)
+
+        await proxy1.recv()
+        source.stop()
+        with self.assertRaises(MediaStreamError):
+            while True:
+                await proxy1.recv()
+
+        with self.assertRaises(MediaStreamError):
+            await asyncio.wait_for(proxy2.recv(), 1)
+
+    @asynctest
+    async def test_unread_consumer_does_not_keep_source(self) -> None:
+        source = AudioStreamTrack()
+        source_ref = weakref.ref(source)
+        relay = MediaRelay()
+        proxy = relay.subscribe(source)
+
+        proxy.stop()
+        del proxy, source
+        gc.collect()
+        self.assertIsNone(source_ref())
 
     @asynctest
     async def test_audio_stop_source(self) -> None:

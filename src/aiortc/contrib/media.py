@@ -687,17 +687,17 @@ class MediaRelay:
         """
         proxy = RelayStreamTrack(self, track, buffered)
         self.__log_debug("Create proxy %s for source %s", id(proxy), id(track))
-        if track not in self.__proxies:
-            self.__proxies[track] = set()
         return proxy
 
     def _start(self, proxy: RelayStreamTrack) -> None:
         track = proxy._source
-        if track is not None and track in self.__proxies:
-            # register proxy
-            if proxy not in self.__proxies[track]:
+        if track is not None:
+            # Register the source on the first read rather than in subscribe(),
+            # since only the reading task removes it.
+            proxies = self.__proxies.setdefault(track, set())
+            if proxy not in proxies:
                 self.__log_debug("Start proxy %s", id(proxy))
-                self.__proxies[track].add(proxy)
+                proxies.add(proxy)
 
             # start worker
             if track not in self.__tasks:
